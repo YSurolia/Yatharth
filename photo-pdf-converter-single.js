@@ -80,23 +80,6 @@
     const toBlob = (canvas, quality) => canvas.convertToBlob({ type: 'image/jpeg', quality });
 
     self.onmessage = async (event) => {
-      if (event.data.detect) {
-        // Live camera preview: find the page in a small frame, for the on-screen outline.
-        const { jobId, detect } = event.data;
-        try {
-          const size = fitWithin(detect.width, detect.height, 320);
-          const canvas = makeCanvas(size.w, size.h);
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          ctx.drawImage(detect, 0, 0, size.w, size.h);
-          const found = detectDocument(ctx.getImageData(0, 0, size.w, size.h));
-          self.postMessage({ jobId, kind: 'done', found });
-        } catch (error) {
-          self.postMessage({ jobId, kind: 'error', message: (error && error.message) || String(error) });
-        } finally {
-          detect.close();
-        }
-        return;
-      }
       if (event.data.frame) {
         // A camera frame (ImageBitmap): turn it into a JPEG off the main thread.
         const { jobId, frame, quality, maxEdge } = event.data;
@@ -2499,19 +2482,7 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
 .camera-modal video {
   position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000;
 }
-.camera-modal.is-mirrored video, .camera-modal.is-mirrored .camera-outline { transform: scaleX(-1); }
-.camera-outline { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
-.camera-outline polygon {
-  fill: rgba(61, 220, 132, 0.12); stroke: #3ddc84; stroke-width: 3; stroke-linejoin: round;
-  opacity: 0; transition: opacity 0.25s ease;
-}
-.camera-outline.is-found polygon { opacity: 1; }
-.camera-outline.is-guess polygon { opacity: 1; fill: rgba(245, 180, 60, 0.08); stroke: #f5b43c; stroke-dasharray: 10 8; }
-.camera-detect {
-  padding: 5px 11px; border-radius: 999px; background: rgba(0, 0, 0, 0.38); color: #e6edf7;
-  font-size: 13px; font-weight: 700; white-space: nowrap;
-}
-.camera-detect.is-found { background: rgba(30, 132, 73, 0.85); color: #fff; }
+.camera-modal.is-mirrored video { transform: scaleX(-1); }
 .camera-flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
 .camera-flash.is-flashing { animation: pps-flash 0.16s ease-out; }
 @keyframes pps-flash { from { opacity: 0.55; } to { opacity: 0; } }
@@ -3037,12 +3008,10 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
 
 <div class="camera-modal" id="cameraModal" role="dialog" aria-modal="true" aria-label="Camera" hidden>
   <video id="cameraVideo" playsinline muted autoplay></video>
-  <svg class="camera-outline" id="cameraOutline" aria-hidden="true"><polygon id="cameraOutlineShape"></polygon></svg>
   <div class="camera-flash" id="cameraFlash"></div>
   <div class="camera-top">
     <span class="camera-title">Camera</span>
     <span class="camera-count" id="cameraCount" aria-live="polite">0 photos</span>
-    <span class="camera-detect" id="cameraDetect" hidden></span>
     <div class="camera-top-actions">
       <button type="button" class="camera-icon-btn" id="cameraSwitchButton" aria-label="Switch camera" hidden>${ICON_SWITCH}</button>
       <button type="button" class="camera-icon-btn" id="cameraCloseButton" aria-label="Close camera">×</button>
@@ -3230,9 +3199,6 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
       cameraVideo: $('cameraVideo'),
       cameraCount: $('cameraCount'),
       cameraHint: $('cameraHint'),
-      cameraOutline: $('cameraOutline'),
-      cameraOutlineShape: $('cameraOutlineShape'),
-      cameraDetect: $('cameraDetect'),
       cameraLast: $('cameraLast'),
       cameraLastCanvas: $('cameraLastCanvas'),
       cameraLastBadge: $('cameraLastBadge'),
@@ -3286,7 +3252,7 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
 
       getPool();
       const scanNew = ui.scanAllInput.checked && !ui.scanAllInput.indeterminate;
-      if (scanNew || fromCamera) state.scanReport = true;
+      if (scanNew) state.scanReport = true;
       let firstNew = null;
       for (const file of files) {
         const item = {
@@ -3304,7 +3270,7 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
           status: 'pending',
           error: '',
           encoded: null,
-          scan: fromCamera || scanNew, // camera photos are scanned automatically
+          scan: scanNew, // only when "Scan all images" is on
           scanCorners: null,
           scanGuess: null, // best near-miss corners when no page was found with confidence
           scanState: 'off', // 'off' | 'scanned' | 'not-found'
@@ -3452,10 +3418,15 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
       render();
     }
 
+    // "Scan all images": each photo is analysed first (where is the page?), then cropped and straightened.
+    // The status says what's happening, then how many pages were found once every photo is done.
     function setScanAll(on) {
       let changed = 0;
       for (const item of state.items) if (setItemScan(item, on)) changed += 1;
-      if (changed) state.scanReport = true;
+      if (changed) {
+        state.scanReport = true;
+        if (on) setStatus(`Looking for the page in ${plural(changed, 'photo')}…`, 'info');
+      }
       render();
     }
 
@@ -4087,92 +4058,11 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
     }
 
     function stopCameraStream() {
-      stopLiveOutline();
       if (cameraStream) {
         cameraStream.getTracks().forEach((track) => track.stop());
         cameraStream = null;
       }
       ui.cameraVideo.srcObject = null;
-    }
-
-    // ---------- Live page outline: about 4 checks a second on a small copy of the camera picture ----------
-    let liveTimer = 0;
-    let liveBusy = false;
-    let liveLastFound = 0;
-    let liveCorners = null;
-
-    function startLiveOutline() {
-      stopLiveOutline();
-      const workerPool = getPool();
-      if (!workerPool || poolBroken || typeof createImageBitmap !== 'function') return; // needs background workers
-      ui.cameraDetect.hidden = false;
-      ui.cameraDetect.classList.remove('is-found');
-      ui.cameraDetect.textContent = 'Looking for the page…';
-      liveLastFound = performance.now();
-      liveTimer = setInterval(liveTick, 250);
-    }
-
-    function stopLiveOutline() {
-      clearInterval(liveTimer);
-      liveTimer = 0;
-      liveCorners = null;
-      ui.cameraOutline.classList.remove('is-found', 'is-guess');
-      ui.cameraDetect.hidden = true;
-    }
-
-    async function liveTick() {
-      const video = ui.cameraVideo;
-      if (liveBusy || ui.cameraModal.hidden || ui.cameraShutter.disabled || !video.videoWidth) return;
-      const workerPool = getPool();
-      if (!workerPool || poolBroken) return;
-      liveBusy = true; // only one frame in flight, so it never piles up
-      try {
-        const size = fitWithin(video.videoWidth, video.videoHeight, 320);
-        let frame;
-        try {
-          frame = await createImageBitmap(video, { resizeWidth: size.w, resizeHeight: size.h, resizeQuality: 'low' });
-        } catch (_) {
-          frame = await createImageBitmap(video); // browsers without resize options: the worker shrinks it
-        }
-        const result = await workerPool.run({ detect: frame }, FRAME_HOOKS, { transfer: [frame], priority: true });
-        if (liveTimer && !ui.cameraModal.hidden) showLiveOutline(result ? result.found : null);
-      } catch (_) {
-        /* skip this frame */
-      } finally {
-        liveBusy = false;
-      }
-    }
-
-    function showLiveOutline(found) {
-      const now = performance.now();
-      const outline = ui.cameraOutline;
-      if (!found || (!found.confident && found.score < 0.05)) { // weak editor-only guesses aren't drawn live
-        liveCorners = null;
-        outline.classList.remove('is-found', 'is-guess');
-        ui.cameraDetect.classList.remove('is-found');
-        ui.cameraDetect.textContent = now - liveLastFound > 2500 ? 'Show all 4 corners of the page' : 'Looking for the page…';
-        return;
-      }
-      if (found.confident) liveLastFound = now;
-      // Smooth small wobbles; jump straight to big changes.
-      const next = found.corners;
-      const close = liveCorners && next.every((p, i) => Math.hypot(p[0] - liveCorners[i][0], p[1] - liveCorners[i][1]) < 0.06);
-      liveCorners = close ? next.map((p, i) => [(p[0] + liveCorners[i][0]) / 2, (p[1] + liveCorners[i][1]) / 2]) : next;
-      // Map to the screen: the video is shown "contain"-fitted inside the full-screen view.
-      const video = ui.cameraVideo;
-      const boxW = outline.clientWidth;
-      const boxH = outline.clientHeight;
-      const scale = Math.min(boxW / video.videoWidth, boxH / video.videoHeight);
-      const shownW = video.videoWidth * scale;
-      const shownH = video.videoHeight * scale;
-      const offX = (boxW - shownW) / 2;
-      const offY = (boxH - shownH) / 2;
-      outline.setAttribute('viewBox', `0 0 ${boxW} ${boxH}`);
-      ui.cameraOutlineShape.setAttribute('points', liveCorners.map(([u, v]) => `${(offX + u * shownW).toFixed(1)},${(offY + v * shownH).toFixed(1)}`).join(' '));
-      outline.classList.toggle('is-found', found.confident);
-      outline.classList.toggle('is-guess', !found.confident);
-      ui.cameraDetect.classList.toggle('is-found', found.confident);
-      ui.cameraDetect.textContent = found.confident ? 'Page found ✓' : 'Hold steady…';
     }
 
     function showCameraError(error) {
@@ -4189,7 +4079,6 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
       ui.cameraErrorBox.hidden = false;
       ui.cameraHint.classList.add('is-hidden');
       ui.cameraShutter.disabled = true;
-      stopLiveOutline();
       ui.cameraDoneButton.focus();
     }
 
@@ -4200,43 +4089,23 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
       ui.cameraShutter.disabled = true;
 
       // 1080p at 30 fps: starts fast and keeps the preview smooth (4K makes many cameras slow and choppy).
-      const where = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
-      const open = async (width, height) => {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { ...where, width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: 30 } },
-          audio: false,
-        });
-        if (token !== cameraStartToken || ui.cameraModal.hidden) {
-          stream.getTracks().forEach((track) => track.stop());
-          return false;
-        }
-        cameraStream = stream;
-        ui.cameraVideo.srcObject = stream;
-        await ui.cameraVideo.play().catch(() => {});
-        return true;
-      };
-      if (!(await open(1920, 1080))) return;
-      // Phone held upright but the picture came out sideways (wide): some phone browsers don't turn the size
-      // request with the screen. Ask once more with the sizes swapped, so upright pages fill the picture.
-      const shown = ui.cameraVideo;
-      if (!finePointer() && window.innerHeight > window.innerWidth && shown.videoWidth > shown.videoHeight) {
-        stopCameraStream(); // most phones can't open the camera twice at once
-        let reopened;
-        try {
-          reopened = await open(1080, 1920);
-        } catch (_) {
-          reopened = await open(1920, 1080); // that size isn't offered: back to the first one
-        }
-        if (!reopened) return;
+      const size = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
+      const video = deviceId ? { deviceId: { exact: deviceId }, ...size } : { facingMode: { ideal: 'environment' }, ...size };
+      const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+      if (token !== cameraStartToken || ui.cameraModal.hidden) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
       }
 
-      const track = cameraStream.getVideoTracks()[0];
+      cameraStream = stream;
+      const track = stream.getVideoTracks()[0];
       const info = track && typeof track.getSettings === 'function' ? track.getSettings() : {};
       cameraDeviceId = info.deviceId || deviceId || null;
       ui.cameraModal.classList.toggle('is-mirrored', info.facingMode === 'user'); // selfie camera: mirror the preview only
+      ui.cameraVideo.srcObject = stream;
+      await ui.cameraVideo.play().catch(() => {});
       ui.cameraErrorBox.hidden = true;
       ui.cameraShutter.disabled = false;
-      startLiveOutline();
 
       try {
         cameraDevices = (await navigator.mediaDevices.enumerateDevices()).filter((device) => device.kind === 'videoinput');
@@ -4307,10 +4176,12 @@ input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px rgba
       if (taken) {
         cameraAddChain.then(() => {
           setStatus(`Added ${plural(taken, 'photo')} from the camera. ${plural(state.items.length, 'page')} in the queue.`, 'success');
-          // Follow up with how the auto scan went (straight away, or once the last photo is processed).
-          state.reportPrefix = `Added ${plural(taken, 'photo')} from the camera.`;
-          state.scanReport = true;
-          renderControls();
+          // With "Scan all images" on, follow up with how the scan went (once the photos are processed).
+          if (state.items.slice(-taken).some((item) => item.scan)) {
+            state.reportPrefix = `Added ${plural(taken, 'photo')} from the camera.`;
+            state.scanReport = true;
+            renderControls();
+          }
         });
       }
       if (focusBeforeCamera && typeof focusBeforeCamera.focus === 'function') focusBeforeCamera.focus();
