@@ -587,6 +587,7 @@
     let normalAngle = Math.atan2(ny, nx);
     if (normalAngle < 0) normalAngle += Math.PI;
     const samples = sampleCount || Math.max(12, Math.min(48, Math.round(len / 3)));
+    const unit = Math.min(1, Math.max(w, h) / 512);
     let counted = 0;
     let border = 0;
     let hits = 0;
@@ -632,12 +633,16 @@
       // (Ink is far darker than a page's own drop shadow, so a real edge on a white sheet doesn't trigger this.)
       // The paper level is read a little deeper in, so a side lying along the band's inner edge (or a few px
       // into the band) is caught too.
-      const inRef = Math.max(read(lum, sx - nx * 6, sy - ny * 6), read(lum, sx - nx * 10, sy - ny * 10));
+      // Distances are for a 512 px copy and scale with smaller ones (the 360 px second look).
+      const inRef = Math.max(read(lum, sx - nx * 6 * unit, sy - ny * 6 * unit), read(lum, sx - nx * 10 * unit, sy - ny * 10 * unit));
       let darkest = 255;
-      for (let o = -1; o <= 11; o += 2) darkest = Math.min(darkest, read(lum, sx + nx * o, sy + ny * o));
+      for (let o = -1; o <= 11; o += 2) darkest = Math.min(darkest, read(lum, sx + nx * o * unit, sy + ny * o * unit));
       if (inRef - darkest >= 120) {
+        // "Paper again": most of the way back up to the paper's brightness (light falls off across a page,
+        // so the strip beyond the band is often a little darker than the paper on this side of it).
+        const near = Math.max(20, (inRef - darkest) * 0.3);
         for (let o = 14; o <= 38; o += 4) {
-          if (Math.abs(read(lum, sx + nx * o, sy + ny * o) - inRef) <= 20) { banded += 1; break; }
+          if (Math.abs(read(lum, sx + nx * o * unit, sy + ny * o * unit) - inRef) <= near) { banded += 1; break; }
         }
       }
       const inP = (read(paper, sx - nx * 3, sy - ny * 3) + read(paper, sx - nx * 6, sy - ny * 6)) / 2;
@@ -1144,7 +1149,8 @@
   // Returns { corners (4 fractions 0..1, TL TR BR BL), confident, score } or null.
   // `confident: false` = a best guess: not applied automatically, but the corner editor starts from it.
   function detectDocument(imageData, debug) {
-    const SCAN_CONFIDENT = 0.22; // tuned on ~150 test photos (kept inside: this function also runs in the workers)
+    // Tuned on ~600 test photos: no wrong outline scored above 0.14 (kept inside: this also runs in the workers).
+    const SCAN_CONFIDENT = 0.18;
     const SCAN_GUESS = 0.05;
     const times = debug ? {} : null; // optional timing for testing
     let lastMark = debug ? performance.now() : 0;
@@ -1476,6 +1482,55 @@
     return best;
   }
 
+  // The page's real proportions. A photo taken at an angle shrinks the far edge, so plain side lengths make
+  // tilted pages come out squashed. From the 4 corners we recover the camera's focal length and the true
+  // width:height of the rectangle (Zhang & He, "Whiteboard scanning", 2007), assuming the lens centre is the
+  // photo's centre. Results within 4% of A4 (2.5% of US Letter) snap to it exactly.
+  // pts = corners TL, TR, BR, BL in pixels of a w×h image. Returns { w, h } in pixels (at least as detailed as
+  // the photo's own pixels along the page).
+  function scanPageSize(pts, w, h) {
+    const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+    const measuredW = Math.max(dist(pts[0], pts[1]), dist(pts[3], pts[2]));
+    const measuredH = Math.max(dist(pts[0], pts[3]), dist(pts[1], pts[2]));
+    const fallback = { w: measuredW, h: measuredH };
+    const cx = w / 2;
+    const cy = h / 2;
+    const m = [pts[0], pts[1], pts[3], pts[2]].map((p) => [p[0] - cx, p[1] - cy, 1]); // m1 TL, m2 TR, m3 BL, m4 BR
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const c14 = cross(m[0], m[3]);
+    const d2 = dot(cross(m[1], m[3]), m[2]);
+    const d3 = dot(cross(m[2], m[3]), m[1]);
+    if (Math.abs(d2) < 1e-9 || Math.abs(d3) < 1e-9) return fallback;
+    const k2 = dot(c14, m[2]) / d2;
+    const k3 = dot(c14, m[1]) / d3;
+    const n2 = [k2 * m[1][0] - m[0][0], k2 * m[1][1] - m[0][1], k2 - 1];
+    const n3 = [k3 * m[2][0] - m[0][0], k3 * m[2][1] - m[0][1], k3 - 1];
+    // Focal length: a typical phone main camera (≈ 0.75 × the photo's long side), blended with what the outline's
+    // vanishing geometry says. The measurement alone is jumpy when corners are a pixel or two off; the blend
+    // keeps the worst cases small. With little perspective the focal length barely matters anyway.
+    const longSide = Math.max(w, h);
+    let f = longSide * 0.75;
+    const f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2]);
+    if (Number.isFinite(f2) && f2 > 0) {
+      const est = Math.sqrt(f2);
+      if (est > longSide * 0.45 && est < longSide * 3) f = Math.sqrt(est * f);
+    }
+    const along = (n) => Math.sqrt((n[0] * n[0] + n[1] * n[1]) / (f * f) + n[2] * n[2]);
+    let ratio = along(n2) / along(n3); // true width / height
+    if (!Number.isFinite(ratio) || ratio <= 0) return fallback;
+    // Guard against wild results from odd outlines: trust it only near what the photo itself shows.
+    const seen = measuredW / measuredH;
+    if (ratio > seen * 2 || ratio < seen / 2) return fallback;
+    const portrait = ratio < 1;
+    const long = portrait ? 1 / ratio : ratio;
+    for (const [paper, within] of [[Math.SQRT2, 0.04], [11 / 8.5, 0.025]]) { // A4 (and A-series), US Letter
+      if (Math.abs(long - paper) / paper <= within) { ratio = portrait ? 1 / paper : paper; break; }
+    }
+    const outH = Math.max(measuredH, measuredW / ratio);
+    return { w: outH * ratio, h: outH };
+  }
+
   // Find (or reuse) the page corners and return a straightened canvas. If no page is found with confidence,
   // returns { canvas: null, guess } (guess = best near-miss corners for the editor, or null).
   function scanImage(source, srcW, srcH, knownCorners, maxEdge, makeCanvas, refine, manual) {
@@ -1505,12 +1560,8 @@
     // Trim a hair off detected corners so no background sliver is left; corners placed by hand are used exactly.
     const trim = manual ? 0 : 0.006;
     const inset = pts.map((p) => [p[0] + (cx - p[0]) * trim, p[1] + (cy - p[1]) * trim]);
-    const dist = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
-    const size = fitWithin(
-      Math.max(dist(inset[0], inset[1]), dist(inset[3], inset[2])),
-      Math.max(dist(inset[0], inset[3]), dist(inset[1], inset[2])),
-      maxEdge,
-    );
+    const shape = scanPageSize(inset, work.w, work.h); // true proportions, even for pages shot at an angle
+    const size = fitWithin(shape.w, shape.h, maxEdge);
     const outCanvas = makeCanvas(size.w, size.h);
     const outCtx = outCanvas.getContext('2d');
     const outData = outCtx.createImageData(size.w, size.h);
@@ -1519,9 +1570,11 @@
     return { canvas: outCanvas, w: size.w, h: size.h, corners };
   }
 
-  // Page looks. "enhanced": evens out the lighting, whitens the paper and darkens the text (keeps colour).
-  // "bw": a crisp black-and-white scan. Both work by measuring the paper's brightness everywhere
-  // (on a small copy with the text wiped out) and dividing it out, so shadows and dim corners disappear.
+  // Page looks. "enhanced": even lighting, white paper (any colour cast from indoor light removed), darker and
+  // slightly sharpened text; ink colours are kept. "bw": a crisp black-and-white scan that keeps faint pencil.
+  // Both measure the paper's colour everywhere (on a small copy with the text wiped out) and divide it out, so
+  // shadows, dim corners and yellow light disappear. Big dark areas (photos, diagrams) aren't mistaken for
+  // shadow: the correction is capped at what a real shadow does.
   function applyLook(canvas, w, h, look, makeCanvas) {
     if (look !== 'enhanced' && look !== 'bw') return;
     const small = fitWithin(w, h, 160);
@@ -1530,15 +1583,42 @@
     probeCtx.drawImage(canvas, 0, 0, small.w, small.h);
     const sd = probeCtx.getImageData(0, 0, small.w, small.h).data;
     const sn = small.w * small.h;
-    const lum = new Float32Array(sn);
-    for (let i = 0, j = 0; i < sn; i += 1, j += 4) lum[i] = sd[j] * 0.299 + sd[j + 1] * 0.587 + sd[j + 2] * 0.114;
     const radius = Math.max(2, Math.round(Math.max(small.w, small.h) / 40));
-    let paper = scanMinMax(lum, small.w, small.h, radius, true); // brightest nearby = the paper, text removed
-    paper = scanBlur(scanBlur(paper, small.w, small.h), small.w, small.h);
+    // Paper colour per channel: text wiped out by a "closing" (brightest nearby, then shrunk back so the edge of
+    // a shadow stays where it is instead of leaving a grey band along it), then smoothed.
+    const paperMaps = [0, 1, 2].map((c) => {
+      const channel = new Float32Array(sn);
+      for (let i = 0, j = c; i < sn; i += 1, j += 4) channel[i] = sd[j];
+      const map = scanMinMax(scanMinMax(channel, small.w, small.h, radius, true), small.w, small.h, radius, false);
+      return scanBlur(scanBlur(map, small.w, small.h), small.w, small.h);
+    });
+    // Typical paper colour of the whole page (upper quartile of the paper map).
+    const typical = paperMaps.map((map) => {
+      const sorted = Array.from(map).sort((a, b) => a - b);
+      return Math.max(60, sorted[Math.floor(sorted.length * 0.75)]);
+    });
+    const [paperR, paperG, paperB] = paperMaps;
+    // Shadows are grey and at most ~2.2× darker than the paper. Colourful areas (photos, coloured boxes) are page
+    // content, not shadow: there only the page-wide white balance is used, so they keep their own brightness.
+    const typicalChroma = Math.max(...typical) - Math.min(...typical);
+    for (let i = 0; i < sn; i += 1) {
+      const chroma = Math.max(paperR[i], paperG[i], paperB[i]) - Math.min(paperR[i], paperG[i], paperB[i]);
+      const content = Math.min(1, Math.max(0, (chroma - typicalChroma - 15) / 30));
+      if (content > 0) {
+        paperR[i] += (typical[0] - paperR[i]) * content;
+        paperG[i] += (typical[1] - paperG[i]) * content;
+        paperB[i] += (typical[2] - paperB[i]) * content;
+      }
+    }
+    const [floorR, floorG, floorB] = typical.map((v) => v * 0.45);
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const image = ctx.getImageData(0, 0, w, h);
     const d = image.data;
+    // Brightness at full size, for a light sharpening (unsharp mask over the 3×3 neighbourhood).
+    const lum = new Uint8ClampedArray(w * h);
+    for (let i = 0, j = 0; i < lum.length; i += 1, j += 4) lum[i] = d[j] * 0.299 + d[j + 1] * 0.587 + d[j + 2] * 0.114;
+    const sharpen = 0.6;
     const stepX = (small.w - 1) / Math.max(1, w - 1);
     const stepY = (small.h - 1) / Math.max(1, h - 1);
     const bw = look === 'bw';
@@ -1549,25 +1629,41 @@
       const ty = fy - y0;
       const row0 = y0 * small.w;
       const row1 = y1 * small.w;
+      const up = (y > 0 ? y - 1 : 0) * w;
+      const mid = y * w;
+      const down = (y < h - 1 ? y + 1 : h - 1) * w;
       let i = y * w * 4;
       for (let x = 0; x < w; x += 1) {
         const fx = x * stepX;
         const x0 = fx | 0;
         const x1 = x0 + 1 < small.w ? x0 + 1 : x0;
         const tx = fx - x0;
-        const top = paper[row0 + x0] + (paper[row0 + x1] - paper[row0 + x0]) * tx;
-        const bottom = paper[row1 + x0] + (paper[row1 + x1] - paper[row1 + x0]) * tx;
-        const level = top + (bottom - top) * ty;
-        const gain = 250 / (level < 60 ? 60 : level);
+        const a = row0 + x0; const b = row0 + x1; const c = row1 + x0; const e = row1 + x1;
+        const w00 = (1 - tx) * (1 - ty); const w10 = tx * (1 - ty); const w01 = (1 - tx) * ty; const w11 = tx * ty;
+        let levelR = paperR[a] * w00 + paperR[b] * w10 + paperR[c] * w01 + paperR[e] * w11;
+        let levelG = paperG[a] * w00 + paperG[b] * w10 + paperG[c] * w01 + paperG[e] * w11;
+        let levelB = paperB[a] * w00 + paperB[b] * w10 + paperB[c] * w01 + paperB[e] * w11;
+        if (levelR < floorR) levelR = floorR;
+        if (levelG < floorG) levelG = floorG;
+        if (levelB < floorB) levelB = floorB;
+        const xl = x > 0 ? x - 1 : 0;
+        const xr = x < w - 1 ? x + 1 : w - 1;
+        const around = (lum[up + xl] + lum[up + x] + lum[up + xr] + lum[mid + xl] + lum[mid + xr]
+          + lum[down + xl] + lum[down + x] + lum[down + xr]) / 8;
+        const detail = (lum[mid + x] - around) * sharpen;
+        const r = (d[i] + detail) * (250 / levelR);
+        const g = (d[i + 1] + detail) * (250 / levelG);
+        const bl = (d[i + 2] + detail) * (250 / levelB);
         if (bw) {
-          // Soft threshold: below 150 → black, above 210 → white, smooth in between (no jagged letters).
-          const v = ((d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) * gain - 150) * 4.25;
+          // Soft threshold on the evened-out brightness: below 175 → black, above 222 → white, smooth in
+          // between (no jagged letters). Faint pencil (well above a pure-black threshold) still shows.
+          const v = ((r * 0.299 + g * 0.587 + bl * 0.114) - 175) * 5.4;
           d[i] = v; d[i + 1] = v; d[i + 2] = v; // Uint8ClampedArray clamps to 0..255
         } else {
-          // Levels 40..233 → 0..255 after evening out the light.
-          d[i] = (d[i] * gain - 40) * 1.32;
-          d[i + 1] = (d[i + 1] * gain - 40) * 1.32;
-          d[i + 2] = (d[i + 2] * gain - 40) * 1.32;
+          // Levels 40..233 → 0..255 after evening out the light (paper → pure white, ink → deeper).
+          d[i] = (r - 40) * 1.32;
+          d[i + 1] = (g - 40) * 1.32;
+          d[i + 2] = (bl - 40) * 1.32;
         }
         i += 4;
       }
@@ -1610,7 +1706,7 @@
     scanArea, scanBestQuad, scanOrder, scanQuadFromPoints, scanSideEvidence, scanSnapQuad, scanTightenQuad, scanScoreQuad,
     scanHoughLines, scanQuadsFromLines,
     scanTextUpright, scanOtsu, detectDocument, scanFind,
-    solveHomography, warpPerspective, scanRefineCorners, scanImage, applyLook, preparePage,
+    solveHomography, warpPerspective, scanRefineCorners, scanPageSize, scanImage, applyLook, preparePage,
   ];
 
   // JPEG size + EXIF orientation from the first bytes of a file (no full decode). null if not a JPEG.
